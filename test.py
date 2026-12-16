@@ -1,61 +1,23 @@
 
-import ast
-import pandas as pd
-
-from collections import defaultdict
-from datasets import load_dataset
 from qdrant_client import QdrantClient
-
-
-COLLECTION = "Test"
-MAPPING_CSV = "document_comparison.csv"
+from collections import defaultdict, Counter
+import json
 
 client = QdrantClient(url="http://localhost:6333")
+COLLECTION = "Test"
 
-# --------------------------------------------------
-# 1. Загружаем исходные данные
-# --------------------------------------------------
+documents = defaultdict(lambda: {
+    "total_elements": 0,
+    "element_types": Counter(),
+    "pages": set(),
+    "tables": 0,
+    "images": 0,
+    "titles": 0,
+    "text": 0,
+    "experimental": 0
+})
 
-mapping = pd.read_csv(MAPPING_CSV)
-
-ds = load_dataset(
-    "yubo2333/MMLongBench-Doc",
-    split="train"
-)
-
-
-def parse_list(value):
-    """Преобразует строковое представление списка в Python list."""
-    if value is None:
-        return []
-
-    try:
-        result = ast.literal_eval(value)
-        return result if isinstance(result, list) else []
-    except (ValueError, SyntaxError, TypeError):
-        return []
-
-
-# --------------------------------------------------
-# 2. Строим mapping filename -> MD5
-# --------------------------------------------------
-
-filename_to_hash = {}
-
-for _, row in mapping.iterrows():
-    filename = str(row["filename"])
-    md5 = str(row["md5"]).strip()
-
-    filename_to_hash[filename] = md5
-
-
-# --------------------------------------------------
-# 3. Собираем страницы и chunks из Qdrant
-# --------------------------------------------------
-
-hash_pages = defaultdict(set)
-hash_chunks = defaultdict(int)
-
+total_points = 0
 offset = None
 
 while True:
@@ -68,180 +30,72 @@ while True:
     )
 
     for point in points:
+        total_points += 1
         payload = point.payload or {}
 
         file_hash = payload.get("file_hash")
-
         if not file_hash:
             continue
 
-        file_hash = str(file_hash)
+        doc = documents[file_hash]
 
-        hash_chunks[file_hash] += 1
+        doc["total_elements"] += 1
 
-        # Вариант 1: page_idx на верхнем уровне
-        page_idx = payload.get("page_idx")
+        element_type = payload.get("element_type", "unknown")
+        doc["element_types"][element_type] += 1
 
-        if page_idx is not None:
-            hash_pages[file_hash].add(int(page_idx))
+        if element_type == "table":
+            doc["tables"] += 1
+        elif element_type == "image":
+            doc["images"] += 1
+        elif element_type == "title":
+            doc["titles"] += 1
+        elif element_type == "text":
+            doc["text"] += 1
 
-        # Вариант 2: page_idx внутри original_element
-        original = payload.get("original_element") or {}
+        if "page_idx" in payload:
+            doc["pages"].add(payload["page_idx"])
 
-        page_idx = original.get("page_idx")
-
-        if page_idx is not None:
-            hash_pages[file_hash].add(int(page_idx))
+        if payload.get("experimental") == "True":
+            doc["experimental"] += 1
 
     if offset is None:
         break
 
-
-# --------------------------------------------------
-# 4. Группируем Q&A по документам
-# --------------------------------------------------
-
-dataset_docs = defaultdict(list)
-
-for qa_index, item in enumerate(ds):
-    dataset_docs[item["doc_id"]].append({
-        "qa_index": qa_index,
-        "question": item["question"],
-        "answer": item["answer"],
-        "evidence_pages": parse_list(item["evidence_pages"]),
-        "evidence_sources": parse_list(item["evidence_sources"]),
-        "answer_format": item["answer_format"],
-        "doc_type": item["doc_type"]
-    })
-
-
-# --------------------------------------------------
-# 5. Проверяем соответствие страниц
-# --------------------------------------------------
-
-results = []
-
-for filename, qa_items in dataset_docs.items():
-
-    md5 = filename_to_hash.get(filename)
-
-    if md5 is None:
-        qdrant_pages = set()
-        chunks = 0
-    else:
-        qdrant_pages = hash_pages.get(md5, set())
-        chunks = hash_chunks.get(md5, 0)
-
-    for qa in qa_items:
-
-        evidence = set(
-            int(page) for page in qa["evidence_pages"]
-        )
-
-        # Гипотеза A: нумерация совпадает
-        exact_matches = evidence & qdrant_pages
-
-        # Гипотеза B: evidence_pages на 1 больше page_idx
-        shifted_matches = {
-            page for page in evidence
-            if page - 1 in qdrant_pages
-        }
-
-        all_exact = (
-            bool(evidence)
-            and evidence.issubset(qdrant_pages)
-        )
-
-        all_shifted = (
-            bool(evidence)
-            and all(page - 1 in qdrant_pages for page in evidence)
-        )
-
-        results.append({
-            "qa_index": qa["qa_index"],
-            "filename": filename,
-            "md5": md5,
-            "chunks": chunks,
-            "question": qa["question"],
-            "answer": qa["answer"],
-            "evidence_pages": str(sorted(evidence)),
-            "evidence_sources": str(qa["evidence_sources"]),
-            "answer_format": qa["answer_format"],
-            "qdrant_pages_count": len(qdrant_pages),
-            "exact_matched_pages": str(sorted(exact_matches)),
-            "shifted_matched_pages": str(sorted(shifted_matches)),
-            "all_pages_exact": all_exact,
-            "all_pages_shifted": all_shifted,
-            "document_found": chunks > 0
-        })
-
-
-# --------------------------------------------------
-# 6. Сохраняем подробный отчёт
-# --------------------------------------------------
-
-report = pd.DataFrame(results)
-
-report.to_csv(
-    "mmlongbench_evidence_audit.csv",
-    index=False
-)
-
-
-# --------------------------------------------------
-# 7. Общая статистика
-# --------------------------------------------------
-
 print("=" * 70)
-print("EVIDENCE AUDIT")
+print("DOCUMENT INVENTORY")
 print("=" * 70)
 
-print("Total QA records:", len(report))
+print("TOTAL POINTS:", total_points)
+print("UNIQUE DOCUMENTS:", len(documents))
 
-print(
-    "QA with document in Qdrant:",
-    report["document_found"].sum()
+print("\nDOCUMENT SIZE DISTRIBUTION:")
+sizes = Counter(
+    doc["total_elements"] for doc in documents.values()
 )
 
-print(
-    "QA with all evidence pages matched exactly:",
-    report["all_pages_exact"].sum()
-)
+for size, count in sorted(sizes.items()):
+    print(f"{size} elements: {count} documents")
 
-print(
-    "QA with all evidence pages matched with -1 offset:",
-    report["all_pages_shifted"].sum()
-)
+print("\nELEMENT TYPE TOTALS:")
+type_totals = Counter()
 
-print(
-    "QA with no evidence pages:",
-    (report["evidence_pages"] == "[]").sum()
-)
+for doc in documents.values():
+    type_totals.update(doc["element_types"])
 
-print("\nDOCUMENTS WITHOUT QDRANT MATCH:")
+for element_type, count in type_totals.most_common():
+    print(f"{element_type}: {count}")
 
-missing = report[
-    ~report["document_found"]
-]["filename"].drop_duplicates()
+print("\nDOCUMENT SAMPLES:")
+for file_hash, doc in list(documents.items())[:15]:
+    print(json.dumps({
+        "file_hash": file_hash,
+        "total_elements": doc["total_elements"],
+        "element_types": dict(doc["element_types"]),
+        "unique_pages": len(doc["pages"]),
+        "tables": doc["tables"],
+        "images": doc["images"],
+        "experimental": doc["experimental"]
+    }, ensure_ascii=False, indent=2))
 
-for filename in missing:
-    print(filename)
-
-
-print("\nFIRST 20 QA RESULTS:")
-
-print(
-    report[
-        [
-            "filename",
-            "evidence_pages",
-            "qdrant_pages_count",
-            "exact_matched_pages",
-            "shifted_matched_pages",
-            "all_pages_exact",
-            "all_pages_shifted"
-        ]
-    ].head(20).to_string(index=False)
-)
-
-print("\nSaved: mmlongbench_evidence_audit.csv")
+print("\nDONE")
