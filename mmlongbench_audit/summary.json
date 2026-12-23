@@ -1,0 +1,19 @@
+{
+  "dataset": "yubo2333/MMLongBench-Doc",
+  "split": "train",
+  "collection": "Test",
+  "dataset_questions": 1091,
+  "dataset_unique_documents": 135,
+  "qdrant_unique_file_hashes": 130,
+  "documents_with_filename_md5_mapping": 131,
+  "documents_matched_to_qdrant": 131,
+  "questions_matched_to_qdrant": 1051,
+  "questions_unmatched_to_qdrant": 40,
+  "matched_not_answerable_questions": 233,
+  "matched_answerable_questions": 818,
+  "matched_questions_with_nonempty_evidence_pages": 816,
+  "exact_index_full_page_coverage": 428,
+  "minus_one_index_full_page_coverage": 497,
+  "matched_questions_with_zero_qdrant_pages": 42,
+  "warning": "Page-index convention is not automatically selected. Compare exact_page_full_coverage and minus_one_page_full_coverage and manually inspect examples before preparing training data."
+}
